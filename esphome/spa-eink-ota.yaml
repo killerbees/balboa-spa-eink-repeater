@@ -1,0 +1,12 @@
+# Build this profile to enable authenticated MQTT-triggered OTA.
+substitutions:
+  eink_ota_url: !secret eink_ota_url
+  eink_ota_key: !secret eink_ota_key
+
+packages:
+  repeater: !include spa-eink.yaml
+  http_ota: !include eink_http_ota.yaml
+
+esphome:
+  project:
+    version: 0.1.2

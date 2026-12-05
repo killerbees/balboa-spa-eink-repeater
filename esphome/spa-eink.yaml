@@ -71,13 +71,15 @@ mqtt:
       - binary_sensor.template.publish:
           id: mqtt_connected
           state: ON
-      - script.execute: request_gateway_status
       - script.execute: request_gateway_diagnostics
       - script.execute: request_gateway_rs485_status
       - script.execute: publish_device_status
   on_disconnect:
     then:
-      - lambda: id(gateway_online) = false;
+      - lambda: |-
+          id(gateway_online) = false;
+          id(last_spa_status_ms) = 0;
+          id(spa_circulation_known) = false;
       - binary_sensor.template.publish:
           id: mqtt_connected
           state: OFF
@@ -107,11 +109,6 @@ mqtt:
               const bool fresh = spa["fresh"] | false;
               if (fresh && spa["state"].is<JsonObjectConst>()) {
                 JsonObjectConst state = spa["state"].as<JsonObjectConst>();
-                id(last_spa_status_ms) = millis();
-                if (!state["current_temperature_c"].isNull())
-                  id(spa_current_temperature).publish_state(state["current_temperature_c"].as<float>());
-                if (!state["target_temperature_c"].isNull())
-                  id(spa_target_temperature).publish_state(state["target_temperature_c"].as<float>());
                 id(spa_notification_code) = state["notification"] | 0;
                 id(spa_heating_mode_raw) = state["heating_mode_raw"] | 0;
                 id(spa_temperature_range_raw) = state["temperature_range_raw"] | 0;
@@ -119,13 +116,6 @@ mqtt:
                   JsonArrayConst pumps = state["pumps"].as<JsonArrayConst>();
                   if (pumps.size() > 0) id(spa_jets_speed).publish_state(pumps[0].as<int>());
                 }
-                if (state["lights"].is<JsonArrayConst>()) {
-                  JsonArrayConst lights = state["lights"].as<JsonArrayConst>();
-                  if (lights.size() > 0) id(spa_light_on) = lights[0].as<bool>();
-                }
-                id(spa_heating_on) = state["heating"] | false;
-                id(spa_priming_on) = state["priming"] | false;
-                id(spa_filter1_on) = state["filter1_running"] | false;
                 id(spa_filter2_on) = state["filter2_running"] | false;
               }
               id(refresh_display).execute();
@@ -136,20 +126,31 @@ mqtt:
               id(gateway_polls_coalesced) = debug["polls_coalesced"] | 0;
               id(gateway_event_pending) = debug["pending"] | 0;
               JsonArrayConst events = x["debug"]["events"].as<JsonArrayConst>();
+              constexpr uint64_t ALERT_DURATION_MS = 120000;
+              const auto response_uptime = x["uptime_ms"].as<uint64_t>();
               for (JsonObjectConst event : events) {
+                if (!x["uptime_ms"].is<uint64_t>() || !event["uptime_ms"].is<uint64_t>())
+                  continue;
+                const auto event_uptime = event["uptime_ms"].as<uint64_t>();
+                if (event_uptime > response_uptime || response_uptime - event_uptime >= ALERT_DURATION_MS)
+                  continue;
+                // DEBUG can repeat the same buffered event. Expire from when
+                // it occurred on the gateway, even if the repeater starts later.
+                const auto remaining = static_cast<uint32_t>(
+                    ALERT_DURATION_MS - (response_uptime - event_uptime));
                 const char *kind = event["kind"] | "";
                 if (strcmp(kind, "POSSIBLE_CHANNEL_LEAK") == 0) {
                   id(active_alert) = "POSSIBLE CHANNEL LEAK";
                   id(active_alert_code) = "POSSIBLE_CHANNEL_LEAK";
                   id(alert_event_seq) = event["seq"] | 0;
-                  id(alert_until_ms) = millis() + 120000UL;
+                  id(alert_until_ms) = millis() + remaining;
                 } else if (strcmp(kind, "REJECTED") == 0 &&
                            event["frame_type"] == 0xBF02 &&
                            event["detail"] == 6 && event["channel"] > 0x2F) {
                   id(active_alert) = "INVALID CHANNEL ASSIGNMENT; SPA PACK MAY NEED RESET";
                   id(active_alert_code) = "INVALID_CHANNEL_ASSIGNMENT";
                   id(alert_event_seq) = event["seq"] | 0;
-                  id(alert_until_ms) = millis() + 120000UL;
+                  id(alert_until_ms) = millis() + remaining;
                 }
               }
               id(refresh_display).execute();
@@ -161,7 +162,42 @@ mqtt:
         - lambda: |-
             id(gateway_online) = (x == "online");
             id(gateway_available).publish_state(id(gateway_online));
-            if (id(gateway_online)) id(request_gateway_status).execute();
+            if (!id(gateway_online)) {
+              id(last_spa_status_ms) = 0;
+              id(spa_circulation_known) = false;
+            }
+            id(refresh_display).execute();
+    - topic: ${gateway_prefix}/binary_sensor/spa_bus_connected/state
+      then:
+        - lambda: |-
+            if (x != "ON" && x != "OFF") return;
+            id(last_spa_status_ms) = x == "ON" ? millis() : 0;
+            if (x == "OFF") id(spa_circulation_known) = false;
+            id(refresh_display).execute();
+    - topic: ${gateway_prefix}/binary_sensor/spa_heating/state
+      then:
+        - lambda: |-
+            if (x != "ON" && x != "OFF") return;
+            id(spa_heating_on) = (x == "ON");
+            id(refresh_display).execute();
+    - topic: ${gateway_prefix}/binary_sensor/spa_priming/state
+      then:
+        - lambda: |-
+            if (x != "ON" && x != "OFF") return;
+            id(spa_priming_on) = (x == "ON");
+            id(refresh_display).execute();
+    - topic: ${gateway_prefix}/binary_sensor/spa_filter_cycle_1_running/state
+      then:
+        - lambda: |-
+            if (x != "ON" && x != "OFF") return;
+            id(spa_filter1_on) = (x == "ON");
+            id(refresh_display).execute();
+    - topic: ${gateway_prefix}/binary_sensor/spa_circulation_pump/state
+      then:
+        - lambda: |-
+            if (x != "ON" && x != "OFF") return;
+            id(spa_circulation_on) = (x == "ON");
+            id(spa_circulation_known) = true;
             id(refresh_display).execute();
     - topic: ${display_prefix}/command
       then:
@@ -270,8 +306,6 @@ sensor:
     expire_after: 90s
     on_value:
       then:
-        - lambda: |-
-            id(last_spa_status_ms) = millis();
         - script.execute: refresh_display
   - platform: mqtt_subscribe
     id: spa_target_temperature
@@ -285,10 +319,10 @@ sensor:
     on_value:
       then:
         - script.execute: refresh_display
-  - platform: mqtt_subscribe
+  - platform: template
     id: spa_jets_speed
     name: Spa Jets Speed
-    topic: ${gateway_prefix}/fan/spa_jets/speed_level/state
+    update_interval: never
     accuracy_decimals: 0
     expire_after: 90s
     on_value:
@@ -329,7 +363,7 @@ text_sensor:
   - platform: mqtt_subscribe
     id: spa_jets_state
     name: Spa Jets State
-    topic: ${gateway_prefix}/fan/spa_jets/state
+    topic: ${gateway_prefix}/switch/spa_jets/state
     on_value:
       then:
         - script.execute: refresh_display
@@ -341,6 +375,20 @@ text_sensor:
       then:
         - lambda: |-
             id(spa_light_on) = (x == "ON");
+        - script.execute: refresh_display
+  - platform: mqtt_subscribe
+    id: spa_temperature_range
+    name: Spa Temperature Range
+    topic: ${gateway_prefix}/select/spa_temperature_range/state
+    on_value:
+      then:
+        - script.execute: refresh_display
+  - platform: mqtt_subscribe
+    id: spa_notification
+    name: Spa Notification
+    topic: ${gateway_prefix}/sensor/spa_notification/state
+    on_value:
+      then:
         - script.execute: refresh_display
   - platform: template
     name: Active Spa Alert
@@ -432,6 +480,12 @@ globals:
   - id: spa_heating_on
     type: bool
     initial_value: "false"
+  - id: spa_circulation_on
+    type: bool
+    initial_value: "false"
+  - id: spa_circulation_known
+    type: bool
+    initial_value: "false"
   - id: spa_light_on
     type: bool
     initial_value: "false"
@@ -511,21 +565,20 @@ script:
               mix(spa_fresh);
               mix(id(mqtt_client).is_connected());
               mix(id(show_diagnostics));
-              mix(id(spa_heating_mode_raw));
-              mix(id(spa_temperature_range_raw));
+              mix(id(spa_heating_mode).state == "rest");
+              mix(id(spa_temperature_range).state == "high");
+              mix(id(spa_jets_state).state == "ON");
+              mix(id(spa_circulation_known) && id(spa_circulation_on));
               mix(id(spa_heating_on));
               mix(id(spa_light_on));
               mix(id(spa_priming_on));
-              mix(id(spa_notification_code));
+              for (const char c : id(spa_notification).state) mix(static_cast<uint8_t>(c));
               mix(id(spa_current_temperature).has_state());
               if (id(spa_current_temperature).has_state())
                 mix(static_cast<uint32_t>(id(spa_current_temperature).state * 10.0f + 0.5f));
               mix(id(spa_target_temperature).has_state());
               if (id(spa_target_temperature).has_state())
                 mix(static_cast<uint32_t>(id(spa_target_temperature).state * 10.0f + 0.5f));
-              mix(id(spa_jets_speed).has_state());
-              if (id(spa_jets_speed).has_state())
-                mix(static_cast<uint32_t>(id(spa_jets_speed).state));
               for (const char *p = id(active_alert_code).c_str(); *p; ++p)
                 mix(static_cast<uint8_t>(*p));
               if (id(show_diagnostics)) {
@@ -591,6 +644,9 @@ script:
             else root["spa_target_temperature_c"] = nullptr;
             root["spa_heating_mode_raw"] = id(spa_heating_mode_raw);
             root["spa_temperature_range_raw"] = id(spa_temperature_range_raw);
+            if (root["spa_link"].as<bool>() && id(spa_circulation_known))
+              root["spa_circulation_pump"] = id(spa_circulation_on);
+            else root["spa_circulation_pump"] = nullptr;
             root["spa_heating"] = id(spa_heating_on);
             root["spa_priming"] = id(spa_priming_on);
             root["spa_light"] = id(spa_light_on);
@@ -621,11 +677,6 @@ script:
       - lambda: App.safe_reboot();
 
 interval:
-  - interval: 30s
-    then:
-      - lambda: |-
-          if (id(mqtt_client).is_connected() && id(gateway_online))
-            id(request_gateway_status).execute();
   - interval: 60s
     then:
       - lambda: |-
@@ -684,19 +735,16 @@ display:
           (millis() - id(last_spa_status_ms) < 45000UL);
 
       // Left: mode, heater, jets. Right: range, light, spa telemetry link.
-      // The gateway exposes READY=0, REST=1, READY_IN_REST=3. The TP500
-      // heating-mode select represents READY_IN_REST as "ready", but for
-      // this status glyph both non-READY modes share the Rest icon.
-      if (id(spa_heating_mode_raw) == 1 || id(spa_heating_mode_raw) == 3)
+      if (id(spa_heating_mode).state == "rest")
         it.image(6, 6, id(mdi_rest), icon_white, icon_black);
       else
         it.image(6, 6, id(mdi_ready), icon_white, icon_black);
       it.image(6, 49, id(spa_heating_on) ? id(mdi_heat_on) : id(mdi_heat_off),
                icon_white, icon_black);
-      it.image(6, 92, id(spa_jets_speed).has_state() && id(spa_jets_speed).state > 0
+      it.image(6, 92, id(spa_jets_state).state == "ON"
                          ? id(mdi_jets_on) : id(mdi_jets_off),
                icon_white, icon_black);
-      it.image(width - 30, 6, id(spa_temperature_range_raw) == 1
+      it.image(width - 30, 6, id(spa_temperature_range).state == "high"
                                 ? id(mdi_range_high) : id(mdi_range_low),
                icon_white, icon_black);
       it.image(width - 30, 49, id(spa_light_on) ? id(mdi_light_on) : id(mdi_light_off),
@@ -745,14 +793,20 @@ display:
             it.print(center, 78, id(font_small), Color::WHITE,
                      TextAlign::TOP_CENTER, "SET -- C");
 
+          if (id(spa_circulation_known) && id(spa_circulation_on)) {
+            // Circular arrow at the right of the set point.
+            const int x = center + 51;
+            const int y = 84;
+            it.circle(x, y, 5, Color::WHITE);
+            it.filled_rectangle(x + 1, y - 6, 5, 5, Color::BLACK);
+            it.line(x + 5, y, x + 5, y - 4, Color::WHITE);
+            it.line(x + 5, y, x + 1, y - 1, Color::WHITE);
+          }
           const char *bottom_message = nullptr;
-          char note[32];
-          if (id(spa_notification_code) == 0x04) snprintf(note, sizeof(note), "CLN FLTR");
-          else if (id(spa_notification_code) == 0x09) snprintf(note, sizeof(note), "CHECK SANITIZER");
-          else if (id(spa_notification_code) == 0x0A) snprintf(note, sizeof(note), "CHECK pH");
-          else if (id(spa_notification_code) != 0)
-            snprintf(note, sizeof(note), "SPA NOTE %02X", id(spa_notification_code));
-          if (id(spa_notification_code) != 0) bottom_message = note;
+          const auto &notification = id(spa_notification).state;
+          if (notification == "filter") bottom_message = "CLN FLTR";
+          else if (notification == "sanitizer") bottom_message = "CHECK SANITIZER";
+          else if (notification == "ph") bottom_message = "CHECK pH";
           else if (id(spa_priming_on)) bottom_message = "PRIME PUMPS";
           if (bottom_message != nullptr) {
             int text_x, text_y, text_width, text_height;

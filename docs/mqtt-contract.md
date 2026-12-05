@@ -8,23 +8,19 @@ command topics.
 
 ## Gateway inputs
 
-- `balboa/waveshare/availability`: ESPHome online/offline state.
-- `balboa/waveshare/sensor/spa_current_temperature/state`
-- `balboa/waveshare/sensor/spa_target_temperature/state`
-- `balboa/waveshare/select/spa_heating_mode/state`
-- `balboa/waveshare/fan/spa_jets/state` and `.../speed_level/state`
-- `balboa/waveshare/switch/spa_light/state`
-- `balboa/waveshare/status`: typed JSON CONFIG/STATUS/DEBUG responses, used for
-  fresh spa snapshots and RS-485 diagnostics.
+- `balboa/waveshare/availability` reports gateway MQTT availability.
+- The Waveshare's Home Assistant entity topics provide temperatures, heating
+  mode and range, Jets, Light, heating, priming, Filter 1, circulation and bus
+  connectivity. The display subscribes directly to the gateway.
+- `balboa/waveshare/sensor/spa_notification/state` carries recognized reminders.
+  The circular arrow beside the set point marks reported circulation while the
+  spa link is fresh.
 
-The display requests `STATUS 5` for a current spa snapshot and, on demand and
-once per minute, `STATUS 8` plus `DEBUG 8` for RS-485 counters and bounded event
-provenance. Requests are non-retained. It validates JSON `schema_version`,
-`message`, and selector fields; unknown fields/messages are ignored. A topic's
-arrival alone is not proof of fresh spa telemetry.
-
-The TP500-style spa-link glyph is on only while the gateway is available and
-fresh same-boot spa status is arriving. MQTT online by itself does not light it.
+The display uses live bus-connected updates to track spa-link freshness. It no
+longer polls `STATUS 5` for display state. The repeater's own `STATUS` command
+can still request a gateway snapshot for details such as raw Jets speed and
+notification code. `STATUS 8` and `DEBUG 8` provide bounded RS-485 diagnostics
+on demand and once per minute. Requests are non-retained.
 
 ## Display-device command and status topics
 
@@ -84,3 +80,25 @@ expire after 90 seconds without a refresh; the Spa Link entity separately
 reports stale spa telemetry. The broker has returned the retained discovery
 configs and live health states; Home Assistant's rendered device and entity
 behavior still needs confirmation.
+
+## MQTT-triggered firmware update
+
+Build `esphome/spa-eink-ota.yaml` with an e-ink-specific
+`eink_ota_url` and `eink_ota_key` in local ESPHome secrets. Generate the
+key as 32 random bytes encoded as lowercase hexadecimal. Use a separate key
+and OTA binary from the Waveshare. Native OTA or USB is required for the
+first installation of this profile.
+
+The configured endpoint serves the e-ink OTA-format binary directly with a
+Content-Length. HTTPS validates certificates. HTTP uses the same signed digest
+check and leaves the transfer unencrypted. Restrict access to the artifact,
+which can contain deployment credentials. Redirects are disabled.
+
+For later updates, subscribe to `balboa/spa-eink/ota/challenge` and send a
+non-retained `CHALLENGE` to `balboa/spa-eink/ota/command`. Run
+`python3 tools/sign-eink-ota.py <nonce> <firmware.ota.bin>` against the local
+copy of the staged image and enter the key at the hidden prompt. Publish its
+signed payload to the same command topic without retention. The device accepts
+the nonce once within 60 seconds and checks the signed binary digest before
+finishing the update. The OTA topics are separate from the repeater's regular
+maintenance commands.

@@ -1,0 +1,39 @@
+# Optional ESPHome MQTT-triggered OTA for the repeater.
+esphome:
+  includes:
+    - eink_http_ota.h
+
+http_request:
+  verify_ssl: true
+  follow_redirects: false
+
+ota:
+  - platform: http_request
+
+globals:
+  - id: eink_ota_digest
+    type: std::string
+    restore_value: false
+
+mqtt:
+  on_message:
+    - topic: balboa/spa-eink/ota/command
+      qos: 1
+      then:
+        - if:
+            condition:
+              lambda: |-
+                static esphome::spa_eink::HttpOtaAuthorization authorization;
+                if (x == "CHALLENGE") {
+                  const auto nonce = authorization.challenge(millis());
+                  if (nonce.empty()) return false;
+                  id(mqtt_client).publish(
+                      "balboa/spa-eink/ota/challenge", nonce, 0, false);
+                  return false;
+                }
+                return authorization.authorize(
+                    x, "${eink_ota_key}", millis(), id(eink_ota_digest));
+            then:
+              - ota.http_request.flash:
+                  url: ${eink_ota_url}
+                  md5: !lambda return id(eink_ota_digest);
