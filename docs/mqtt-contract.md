@@ -13,8 +13,9 @@ command topics.
   mode and range, Jets, Light, heating, priming, Filter 1, circulation and bus
   connectivity. The display subscribes directly to the gateway.
 - `balboa/waveshare/sensor/spa_notification/state` carries recognized reminders.
-  The circular arrow beside the set point marks reported circulation while the
-  spa link is fresh.
+  When the spa link is fresh, the set point shows a circular arrow for
+  circulation on and a slashed arrow for circulation off. The icon is blank
+  when the circulation state is unknown.
 
 The display uses live bus-connected updates to track spa-link freshness. It no
 longer polls `STATUS 5` for display state. The repeater's own `STATUS` command

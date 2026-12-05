@@ -227,6 +227,10 @@ font:
   - file: "gfonts://Roboto"
     id: font_large
     size: 34
+  - file: "gfonts://Roboto"
+    id: font_setpoint
+    size: 24
+    glyphs: "0123456789.- SET"
   - file: "gfonts://Roboto@700"
     id: font_temperature
     size: 52
@@ -547,8 +551,16 @@ globals:
 script:
   - id: refresh_display
     then:
-      # Coalesce MQTT bursts and cap physical e-paper refreshes at one every
-      # 16 seconds. The display lambda reads the latest values when it runs.
+      - if:
+          condition:
+            not:
+              script.is_running: redraw_display
+          then:
+            - script.execute: redraw_display
+  - id: redraw_display
+    then:
+      # Keep the first pending redraw even as MQTT state updates arrive.
+      # The display lambda reads the latest values after the wait.
       - delay: !lambda |-
           if (id(last_display_update_ms) == 0) return 8000;
           const uint32_t elapsed = millis() - id(last_display_update_ms);
@@ -568,7 +580,7 @@ script:
               mix(id(spa_heating_mode).state == "rest");
               mix(id(spa_temperature_range).state == "high");
               mix(id(spa_jets_state).state == "ON");
-              mix(id(spa_circulation_known) && id(spa_circulation_on));
+              mix(id(spa_circulation_known) ? (id(spa_circulation_on) ? 2 : 1) : 0);
               mix(id(spa_heating_on));
               mix(id(spa_light_on));
               mix(id(spa_priming_on));
@@ -596,7 +608,7 @@ script:
           then:
             - lambda: id(last_display_update_ms) = millis();
             - component.update: eink_display
-    mode: restart
+    mode: single
   - id: request_gateway_status
     then:
       - mqtt.publish:
@@ -787,20 +799,24 @@ display:
           it.printf(center, 39, id(font_temperature), Color::WHITE,
                     TextAlign::CENTER, "%.1f", id(spa_current_temperature).state);
           if (id(spa_target_temperature).has_state())
-            it.printf(center, 78, id(font_small), Color::WHITE, TextAlign::TOP_CENTER,
-                      "SET %.1f C", id(spa_target_temperature).state);
+            it.printf(center, 66, id(font_setpoint), Color::WHITE, TextAlign::TOP_CENTER,
+                      "SET %.1f", id(spa_target_temperature).state);
           else
-            it.print(center, 78, id(font_small), Color::WHITE,
-                     TextAlign::TOP_CENTER, "SET -- C");
+            it.print(center, 66, id(font_setpoint), Color::WHITE,
+                     TextAlign::TOP_CENTER, "SET --");
 
-          if (id(spa_circulation_known) && id(spa_circulation_on)) {
-            // Circular arrow at the right of the set point.
-            const int x = center + 51;
-            const int y = 84;
-            it.circle(x, y, 5, Color::WHITE);
-            it.filled_rectangle(x + 1, y - 6, 5, 5, Color::BLACK);
-            it.line(x + 5, y, x + 5, y - 4, Color::WHITE);
-            it.line(x + 5, y, x + 1, y - 1, Color::WHITE);
+          if (id(spa_circulation_known)) {
+            const int x = center + 61;
+            const int y = 79;
+            it.circle(x, y, 7, Color::WHITE);
+            it.filled_rectangle(x + 1, y - 8, 8, 7, Color::BLACK);
+            it.line(x + 7, y, x + 7, y - 5, Color::WHITE);
+            it.line(x + 7, y, x + 2, y - 1, Color::WHITE);
+            if (!id(spa_circulation_on)) {
+              it.line(x - 7, y - 8, x + 8, y + 7, Color::BLACK);
+              it.line(x - 8, y - 7, x + 7, y + 8, Color::BLACK);
+              it.line(x - 8, y - 8, x + 8, y + 8, Color::WHITE);
+            }
           }
           const char *bottom_message = nullptr;
           const auto &notification = id(spa_notification).state;
@@ -816,19 +832,19 @@ display:
             constexpr int icon_gap = 8;
             const int group_width = icon_size + icon_gap + text_width;
             const int group_left = center - group_width / 2;
-            it.image(group_left, 92, id(mdi_spa_notification), icon_white, icon_black);
-            it.print(group_left + icon_size + icon_gap, 92 + (icon_size - text_height) / 2,
+            it.image(group_left, 96, id(mdi_spa_notification), icon_white, icon_black);
+            it.print(group_left + icon_size + icon_gap, 96 + (icon_size - text_height) / 2,
                      id(font_small), Color::WHITE, TextAlign::TOP_LEFT, bottom_message);
           }
         } else {
           it.print(center, 39, id(font_temperature), Color::WHITE,
                    TextAlign::CENTER, "--.-");
           if (id(spa_target_temperature).has_state())
-            it.printf(center, 78, id(font_small), Color::WHITE, TextAlign::TOP_CENTER,
-                      "SET %.1f C", id(spa_target_temperature).state);
+            it.printf(center, 66, id(font_setpoint), Color::WHITE, TextAlign::TOP_CENTER,
+                      "SET %.1f", id(spa_target_temperature).state);
           else
-            it.print(center, 78, id(font_small), Color::WHITE,
-                     TextAlign::TOP_CENTER, "SET -- C");
+            it.print(center, 66, id(font_setpoint), Color::WHITE,
+                     TextAlign::TOP_CENTER, "SET --");
           const char *message = "WAITING FOR SPA";
           if (!id(gateway_online)) message = "GATEWAY OFFLINE";
           else if (id(last_spa_status_ms) != 0) message = "SPA LINK LOST";
@@ -839,8 +855,8 @@ display:
           constexpr int icon_gap = 8;
           const int group_width = icon_size + icon_gap + text_width;
           const int group_left = center - group_width / 2;
-          it.image(group_left, 92, id(mdi_spa_notification), icon_white, icon_black);
-          it.print(group_left + icon_size + icon_gap, 92 + (icon_size - text_height) / 2,
+          it.image(group_left, 96, id(mdi_spa_notification), icon_white, icon_black);
+          it.print(group_left + icon_size + icon_gap, 96 + (icon_size - text_height) / 2,
                    id(font_small), Color::WHITE, TextAlign::TOP_LEFT, message);
         }
       }
